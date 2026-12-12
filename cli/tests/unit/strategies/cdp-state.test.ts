@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -17,6 +17,8 @@ vi.mock('node:child_process', () => ({ execFileSync: vi.fn(), spawn: vi.fn() }))
 vi.mock('node:fs', () => ({ existsSync: vi.fn() }));
 vi.mock('node:fs/promises', () => ({
     mkdir: vi.fn().mockResolvedValue(undefined),
+    mkdtemp: vi.fn(),
+    rm: vi.fn(),
     readFile: vi.fn(),
     rename: vi.fn(),
     unlink: vi.fn().mockResolvedValue(undefined),
@@ -46,6 +48,8 @@ beforeEach(() => {
     vi.useFakeTimers();
     files.clear();
     vi.mocked(mkdir).mockResolvedValue(undefined);
+    vi.mocked(mkdtemp).mockImplementation(async (prefix) => `${prefix}test`);
+    vi.mocked(rm).mockResolvedValue(undefined);
     vi.mocked(unlink).mockResolvedValue(undefined);
     vi.mocked(lockfile.lock).mockResolvedValue(vi.fn().mockResolvedValue(undefined));
     vi.mocked(findFreePort).mockResolvedValue(9000);
@@ -262,5 +266,34 @@ describe('CDP orphan discovery with literal paths', () => {
             'failed to kill orphan browser pid=102 (may already be gone)',
         );
         expect(spawn).toHaveBeenCalledTimes(2);
+    });
+
+    it('preserves saved state and removes its private temporary directory when rename fails', async () => {
+        setPlatform('darwin');
+        const dataDir = '/tmp/cdp-profile';
+        const savedState = { pid: 500, port: 9000, users: [], createdAt: 1 };
+        files.set(join(dataDir, '.cdp-state.json'), JSON.stringify(savedState));
+        vi.mocked(rename).mockRejectedValueOnce(new Error('rename failed'));
+
+        const pending = acquireBrowser(
+            dataDir,
+            '/browser',
+            [],
+            10000,
+            logger,
+            'https://example.com',
+        );
+        const rejected = expect(pending).rejects.toThrow('rename failed');
+        await vi.advanceTimersByTimeAsync(1000);
+        await rejected;
+
+        expect(state(dataDir)).toEqual(savedState);
+        const temporaryDir = join(dataDir, '.cdp-state-test');
+        expect(writeFile).toHaveBeenCalledWith(
+            join(temporaryDir, '.cdp-state.json'),
+            expect.any(String),
+            { flag: 'wx', mode: 0o600 },
+        );
+        expect(rm).toHaveBeenCalledWith(temporaryDir, { recursive: true, force: true });
     });
 });

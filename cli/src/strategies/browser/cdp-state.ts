@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
 
@@ -62,10 +62,14 @@ async function readCdpState(dataDir: string): Promise<CdpState | null> {
 }
 
 async function writeCdpState(dataDir: string, state: CdpState): Promise<void> {
-    const file = statePath(dataDir);
-    const tmp = `${file}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify(state, null, 2));
-    await rename(tmp, file);
+    const temporaryDir = await mkdtemp(join(dataDir, '.cdp-state-'));
+    const temporaryFile = join(temporaryDir, STATE_FILENAME);
+    try {
+        await writeFile(temporaryFile, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 });
+        await rename(temporaryFile, statePath(dataDir));
+    } finally {
+        await rm(temporaryDir, { recursive: true, force: true });
+    }
 }
 
 async function clearCdpState(dataDir: string): Promise<void> {
