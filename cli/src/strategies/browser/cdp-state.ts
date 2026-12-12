@@ -1,6 +1,6 @@
-import { execSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import lockfile from 'proper-lockfile';
 
@@ -62,10 +62,14 @@ async function readCdpState(dataDir: string): Promise<CdpState | null> {
 }
 
 async function writeCdpState(dataDir: string, state: CdpState): Promise<void> {
-    const file = statePath(dataDir);
-    const tmp = `${file}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify(state, null, 2));
-    await rename(tmp, file);
+    const temporaryDir = await mkdtemp(join(dataDir, '.cdp-state-'));
+    const temporaryFile = join(temporaryDir, STATE_FILENAME);
+    try {
+        await writeFile(temporaryFile, JSON.stringify(state, null, 2), { flag: 'wx', mode: 0o600 });
+        await rename(temporaryFile, statePath(dataDir));
+    } finally {
+        await rm(temporaryDir, { recursive: true, force: true });
+    }
 }
 
 async function clearCdpState(dataDir: string): Promise<void> {
@@ -332,20 +336,108 @@ async function findOrphanCdpPort(dataDir: string, logger: ILogger): Promise<numb
         return null;
     }
 
-    // Try to find the orphan's PID from lsof or wmic and parse its command line
+    // Find the orphan's process and parse its command line.
     if (process.platform === 'win32') {
         return findOrphanPortWindows(dataDir, logger);
     }
     return findOrphanPortUnix(dataDir, logger);
 }
 
+interface ListedProcess {
+    pid: number;
+    commandLine: string;
+}
+
+function usesDataDir(commandLine: string, dataDir: string): boolean {
+    const flag = '--user-data-dir=';
+    const args = [`${flag}${dataDir}`, `${flag}"${dataDir}"`, `${flag}'${dataDir}'`];
+    return args.some((arg) => {
+        let index = commandLine.indexOf(arg);
+        while (index !== -1) {
+            const before = commandLine[index - 1];
+            const end = index + arg.length;
+            const after = commandLine[end];
+            if (
+                ((index === 0 || /\s/.test(before)) &&
+                    (end === commandLine.length || /\s/.test(after))) ||
+                ((before === '"' || before === "'") &&
+                    after === before &&
+                    (end + 1 === commandLine.length || /\s/.test(commandLine[end + 1])))
+            ) {
+                return true;
+            }
+            index = commandLine.indexOf(arg, index + 1);
+        }
+        return false;
+    });
+}
+
+function listUnixProcesses(): ListedProcess[] {
+    const output = execFileSync('ps', ['-axww', '-o', 'pid=,args='], {
+        encoding: 'utf-8',
+        timeout: 5000,
+    });
+    const processes: ListedProcess[] = [];
+    for (const line of output.split('\n')) {
+        const match = line.match(/^\s*(\d+)\s+(.*)$/);
+        if (match) processes.push({ pid: Number(match[1]), commandLine: match[2] });
+    }
+    return processes;
+}
+
+function listWindowsProcesses(): ListedProcess[] {
+    try {
+        // Query all processes: paths must not become WQL or PowerShell source.
+        const output = execFileSync(
+            'wmic',
+            ['process', 'get', 'CommandLine,ProcessId', '/format:list'],
+            {
+                encoding: 'utf-8',
+                timeout: 5000,
+            },
+        );
+        const processes: ListedProcess[] = [];
+        for (const record of output.replace(/\r/g, '').split(/\n\s*\n/)) {
+            const commandLine = record.match(/^CommandLine=(.*)$/m);
+            const pid = record.match(/^ProcessId=(\d+)\s*$/m);
+            if (commandLine && pid) {
+                processes.push({ pid: Number(pid[1]), commandLine: commandLine[1] });
+            }
+        }
+        return processes;
+    } catch {
+        // WMIC is absent on newer Windows versions.
+        const output = execFileSync(
+            'powershell',
+            [
+                '-NoProfile',
+                '-Command',
+                'Get-CimInstance Win32_Process | Select-Object CommandLine,ProcessId | ConvertTo-Json -Compress',
+            ],
+            { encoding: 'utf-8', timeout: 10000 },
+        );
+        const records = JSON.parse(output) as
+            | { CommandLine: string | null; ProcessId: number }
+            | { CommandLine: string | null; ProcessId: number }[]
+            | null;
+        const processes: ListedProcess[] = [];
+        for (const record of Array.isArray(records) ? records : records ? [records] : []) {
+            if (record.CommandLine !== null) {
+                processes.push({ pid: record.ProcessId, commandLine: record.CommandLine });
+            }
+        }
+        return processes;
+    }
+}
+
 async function findOrphanPortUnix(dataDir: string, logger: ILogger): Promise<number | null> {
     try {
-        const output = execSync(
-            `ps aux | grep -- '--user-data-dir=${dataDir}' | grep -- '--remote-debugging-port=' | grep -v grep`,
-            { encoding: 'utf-8', timeout: 5000 },
+        const orphan = listUnixProcesses().find(
+            ({ commandLine }) =>
+                usesDataDir(commandLine, dataDir) &&
+                /--remote-debugging-port=\d+/.test(commandLine),
         );
-        const match = output.match(/--remote-debugging-port=(\d+)/);
+        const match = orphan?.commandLine.match(/--remote-debugging-port=(\d+)/);
         if (match) {
             const port = parseInt(match[1], 10);
             logger.info(`found orphan CDP port ${port} from process list`);
@@ -358,37 +450,20 @@ async function findOrphanPortUnix(dataDir: string, logger: ILogger): Promise<num
 }
 
 async function findOrphanPortWindows(dataDir: string, logger: ILogger): Promise<number | null> {
-    const escapedDir = dataDir.replace(/\\/g, '\\\\');
-
-    // Try wmic first (available on Windows 10 / Server 2022 and earlier)
     try {
-        const output = execSync(
-            `wmic process where "CommandLine like '%--user-data-dir=${escapedDir}%'" get CommandLine /format:list`,
-            { encoding: 'utf-8', timeout: 5000 },
+        const orphan = listWindowsProcesses().find(
+            ({ commandLine }) =>
+                usesDataDir(commandLine, dataDir) &&
+                /--remote-debugging-port=\d+/.test(commandLine),
         );
-        const match = output.match(/--remote-debugging-port=(\d+)/);
+        const match = orphan?.commandLine.match(/--remote-debugging-port=(\d+)/);
         if (match) {
             const port = parseInt(match[1], 10);
-            logger.info(`found orphan CDP port ${port} from wmic`);
+            logger.info(`found orphan CDP port ${port} from Windows process list`);
             return port;
         }
     } catch {
-        // wmic unavailable or no match — try PowerShell fallback
-        try {
-            const psCmd = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--user-data-dir=${escapedDir}*' } | Select-Object -ExpandProperty CommandLine`;
-            const output = execSync(`powershell -NoProfile -Command "${psCmd}"`, {
-                encoding: 'utf-8',
-                timeout: 10000,
-            });
-            const match = output.match(/--remote-debugging-port=(\d+)/);
-            if (match) {
-                const port = parseInt(match[1], 10);
-                logger.info(`found orphan CDP port ${port} from PowerShell`);
-                return port;
-            }
-        } catch {
-            // No matching process on either method
-        }
+        // No matching process on either method
     }
     return null;
 }
@@ -396,19 +471,26 @@ async function findOrphanPortWindows(dataDir: string, logger: ILogger): Promise<
 async function getPidForPort(port: number): Promise<number | null> {
     if (process.platform === 'win32') {
         try {
-            const output = execSync(`netstat -ano | findstr :${port}`, {
+            const output = execFileSync('netstat', ['-ano'], {
                 encoding: 'utf-8',
                 timeout: 5000,
             });
-            const match = output.match(/LISTENING\s+(\d+)/);
-            if (match) return parseInt(match[1], 10);
+            for (const line of output.split('\n')) {
+                const fields = line.trim().split(/\s+/);
+                if (fields[1]?.endsWith(`:${port}`) && fields[3] === 'LISTENING') {
+                    return parseInt(fields[4], 10);
+                }
+            }
         } catch {
             // ignore
         }
         return null;
     }
     try {
-        const output = execSync(`lsof -ti :${port}`, { encoding: 'utf-8', timeout: 5000 });
+        const output = execFileSync('lsof', ['-ti', `:${port}`], {
+            encoding: 'utf-8',
+            timeout: 5000,
+        });
         const pid = parseInt(output.trim().split('\n')[0], 10);
         return isNaN(pid) ? null : pid;
     } catch {
@@ -417,44 +499,27 @@ async function getPidForPort(port: number): Promise<number | null> {
 }
 
 async function killOrphanByDataDir(dataDir: string, logger: ILogger): Promise<void> {
-    if (process.platform === 'win32') {
-        const escapedDir = dataDir.replace(/\\/g, '\\\\');
-        let killed = false;
-
-        // Try wmic first
-        try {
-            execSync(
-                `wmic process where "CommandLine like '%--user-data-dir=${escapedDir}%'" call terminate`,
-                { stdio: 'ignore', timeout: 5000 },
-            );
-            logger.info(`killed orphan browser via wmic`);
-            killed = true;
-        } catch {
-            // wmic unavailable — try PowerShell fallback
-        }
-
-        if (!killed) {
+    try {
+        const processes =
+            process.platform === 'win32' ? listWindowsProcesses() : listUnixProcesses();
+        for (const { pid, commandLine } of processes) {
+            if (!usesDataDir(commandLine, dataDir)) continue;
             try {
-                const psCmd = `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--user-data-dir=${escapedDir}*' } | Invoke-CimMethod -MethodName Terminate`;
-                execSync(`powershell -NoProfile -Command "${psCmd}"`, {
-                    stdio: 'ignore',
-                    timeout: 10000,
-                });
-                logger.info(`killed orphan browser via PowerShell`);
+                if (process.platform === 'win32') {
+                    execFileSync('taskkill', ['/F', '/PID', String(pid)], {
+                        stdio: 'ignore',
+                        timeout: 5000,
+                    });
+                } else {
+                    process.kill(pid, 'SIGTERM');
+                }
+                logger.info(`killed orphan browser pid=${pid}`);
             } catch {
-                logger.warn(`failed to kill orphan browser`);
+                logger.warn(`failed to kill orphan browser pid=${pid} (may already be gone)`);
             }
         }
-    } else {
-        try {
-            execSync(`pkill -f -- '--user-data-dir=${dataDir}'`, {
-                stdio: 'ignore',
-                timeout: 5000,
-            });
-            logger.info(`killed orphan browser via pkill`);
-        } catch {
-            logger.warn(`failed to kill orphan via pkill (may already be gone)`);
-        }
+    } catch {
+        logger.warn(`failed to find orphan browser processes`);
     }
     // Give OS time to release resources
     await new Promise((r) => setTimeout(r, 1000));

@@ -3,7 +3,7 @@
  * Supports macOS, Windows, and Linux.
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 
@@ -67,7 +67,10 @@ const LINUX_WHICH_CANDIDATES: Array<{ name: string; bin: string }> = [
 
 function whichSync(bin: string): string | null {
     try {
-        const result = execSync(`which ${bin} 2>/dev/null`, { encoding: 'utf-8' }).trim();
+        const result = execFileSync('which', [bin], {
+            encoding: 'utf-8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
         return result.length > 0 ? result : null;
     } catch {
         return null;

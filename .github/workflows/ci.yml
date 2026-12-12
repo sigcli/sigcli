@@ -36,6 +36,26 @@ jobs:
             - name: Lint
               run: pnpm lint
 
+    plugin-scan:
+        name: Plugin Security Scan
+        runs-on: ubuntu-latest
+
+        steps:
+            - name: Checkout
+              uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+              with:
+                  persist-credentials: false
+
+            - name: Scan plugin source
+              uses: hashgraph-online/ai-plugin-scanner-action@6ed3f34b07bbd674da934c532cc7473ab6365d29 # v1.2.821
+              with:
+                  plugin_dir: '.'
+                  min_score: 75
+                  fail_on_severity: none
+                  trust_repository_policy: false
+                  online: false
+                  pr_comment: 'off'
+
     ci:
         name: CI (Node ${{ matrix.node-version }})
         runs-on: ubuntu-latest

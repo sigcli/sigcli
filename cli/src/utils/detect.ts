@@ -3,7 +3,7 @@
  * Shared by CLI commands (doctor, init).
  */
 
-import { execSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
 /**
@@ -28,7 +28,7 @@ export function findChannelBrowser(channel: string): string | null {
         };
         if (bins[channel]) {
             try {
-                execSync(`which ${bins[channel]}`, { stdio: 'ignore' });
+                execFileSync('which', [bins[channel]], { stdio: 'ignore' });
                 return bins[channel];
             } catch {
                 return null;

@@ -37,7 +37,7 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 vi.mock('node:child_process', () => ({
-    execSync: vi.fn(),
+    execFileSync: vi.fn(),
     execFile: vi.fn(),
 }));
 
