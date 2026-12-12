@@ -31,7 +31,7 @@ vi.mock('node:fs/promises', () => ({
 }));
 
 vi.mock('node:child_process', () => ({
-    execSync: vi.fn(),
+    execFileSync: vi.fn(),
 }));
 
 // Mock validateConfig to always succeed so init logic is testable in isolation.
