@@ -37,13 +37,13 @@ jobs:
               uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
             - name: Initialize CodeQL
-              uses: github/codeql-action/init@6f5948dfacef28e207b48d0905cf90c03365536d # v3.37.9
+              uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
               with:
                   languages: ${{ matrix.language }}
                   build-mode: ${{ matrix.build-mode }}
                   queries: security-and-quality
 
             - name: Perform CodeQL Analysis
-              uses: github/codeql-action/analyze@6f5948dfacef28e207b48d0905cf90c03365536d # v3.37.9
+              uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
               with:
                   category: '/language:${{ matrix.language }}'
